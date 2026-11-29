@@ -5,6 +5,10 @@ On-disk layout (``DATA_DIR`` defaults to ``./instance``)::
     state.json
     uploads/<image_id>.png
     downloads/<token>.zip        # stale zips are removed on every mutation
+    derived/<image_id>_<key>.png # cached browser derivatives (thumbnail/local)
+
+Only derived images (at most 1024 px per axis) are ever sent to the browser
+for annotation; crop previews and ZIPs are still cut from the originals.
 
 The *download token* is the SHA-256 of the canonical JSON of the whole
 state.  Any change to the roster, an image, a face box or a crop box changes
@@ -35,10 +39,13 @@ class Store:
         self.data_dir = Path(data_dir) if data_dir else default_data_dir()
         self.uploads_dir = self.data_dir / "uploads"
         self.downloads_dir = self.data_dir / "downloads"
+        self.derived_dir = self.data_dir / "derived"
         self.state_path = self.data_dir / "state.json"
         self.lock = threading.RLock()
+        self._fingerprints: dict[str, tuple[int, int, str]] = {}
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        self.derived_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ #
     # state
@@ -110,3 +117,42 @@ class Store:
 
     def find_image(self, state: dict, image_id: str) -> dict | None:
         return next((im for im in state.get("images", []) if im["id"] == image_id), None)
+
+    # ------------------------------------------------------------------ #
+    # derived annotation images
+    # ------------------------------------------------------------------ #
+    def derived_path(self, image_id: str, key: str) -> Path:
+        """Cache path for a browser derivative (thumbnail or local window)."""
+        safe_id = Path(image_id).name
+        safe_key = "".join(ch for ch in str(key) if ch.isalnum() or ch in "_-")
+        return self.derived_dir / f"{safe_id}_{safe_key}.png"
+
+    def source_fingerprint(self, image_id: str) -> str:
+        """Content hash of the original, so re-uploaded ids never reuse caches.
+
+        Memoised on (mtime_ns, size); originals are immutable for the life of
+        an image id, so re-reading a multi-MB PNG on every window request
+        would be wasted work.
+        """
+        path = self.image_path(image_id)
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        cached = self._fingerprints.get(image_id)
+        if cached and cached[:2] == stamp:
+            return cached[2]
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        value = digest.hexdigest()[:16]
+        self._fingerprints[image_id] = (stamp[0], stamp[1], value)
+        return value
+
+    def purge_derived(self, image_id: str) -> None:
+        safe_id = Path(image_id).name
+        self._fingerprints.pop(image_id, None)
+        for path in self.derived_dir.glob(f"{safe_id}_*.png"):
+            try:
+                path.unlink()
+            except OSError:
+                pass

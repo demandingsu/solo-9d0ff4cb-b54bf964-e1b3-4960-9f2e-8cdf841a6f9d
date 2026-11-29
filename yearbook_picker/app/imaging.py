@@ -12,6 +12,75 @@ from PIL import Image, ImageDraw, ImageFont
 from .solver import valid_rect
 
 # --------------------------------------------------------------------------- #
+# annotation derivatives (browser only ever decodes these, never the original)
+# --------------------------------------------------------------------------- #
+DERIVED_MAX_DIM = 1024      # derived PNG and annotation canvas, per axis
+LOCAL_VIEW_SIZE = 1024      # original-pixel window selected around a click
+
+
+def fit_derived_size(width: int, height: int,
+                     max_dim: int = DERIVED_MAX_DIM) -> tuple[int, int]:
+    """Size of the whole-image thumbnail, never above *max_dim* per axis.
+
+    Images smaller than the cap are returned unchanged (no upscaling).
+    """
+    width, height = int(width), int(height)
+    if width <= 0 or height <= 0:
+        raise ValueError("image dimensions must be positive")
+    max_dim = max(1, min(int(max_dim), DERIVED_MAX_DIM))
+    scale = min(1.0, max_dim / width, max_dim / height)
+    out_w = max(1, min(max_dim, int(round(width * scale))))
+    out_h = max(1, min(max_dim, int(round(height * scale))))
+    return out_w, out_h
+
+
+def local_region(width: int, height: int, cx: int, cy: int,
+                 size: int = LOCAL_VIEW_SIZE) -> dict:
+    """Clipped original-pixel window centred on (cx, cy), at most size².
+
+    The window is 1:1 with the original; it only shrinks at the image border
+    or when the source is smaller than the requested window.
+    """
+    width, height = int(width), int(height)
+    if width <= 0 or height <= 0:
+        raise ValueError("image dimensions must be positive")
+    size = max(1, min(int(size), DERIVED_MAX_DIM))
+    w = min(size, width)
+    h = min(size, height)
+    x = min(max(int(round(cx)) - w // 2, 0), width - w)
+    y = min(max(int(round(cy)) - h // 2, 0), height - h)
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
+def render_derived_png(image_path: str | Path, region: dict,
+                       out_size: tuple[int, int]) -> bytes:
+    """Render a derived PNG from *region* of the original image.
+
+    ``out_size`` is the final pixel size; it equals the region for the 1:1
+    local view and is scaled down for the whole-image thumbnail.
+    """
+    with Image.open(image_path) as im:
+        im.load()
+        if not valid_rect(region, im.width, im.height):
+            raise ValueError("derived region is outside the image or empty")
+        box = (int(region["x"]), int(region["y"]),
+               int(region["x"]) + int(region["w"]),
+               int(region["y"]) + int(region["h"]))
+        part = im.crop(box)
+        if part.mode == "P":
+            part = part.convert("RGBA")
+        out_w, out_h = int(out_size[0]), int(out_size[1])
+        if out_w <= 0 or out_h <= 0 or out_w > DERIVED_MAX_DIM \
+                or out_h > DERIVED_MAX_DIM:
+            raise ValueError("derived size must be within 1..1024 per axis")
+        if part.size != (out_w, out_h):
+            part = part.resize((out_w, out_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        part.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
 # crop rendering
 # --------------------------------------------------------------------------- #
 def render_crop_png(image_path: str | Path, crop: dict) -> bytes:

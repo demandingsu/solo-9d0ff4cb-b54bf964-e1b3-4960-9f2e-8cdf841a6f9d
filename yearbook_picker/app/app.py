@@ -11,6 +11,11 @@ from . import imaging
 from .solver import MAX_CROPS_PER_IMAGE, MAX_IMAGES, summarize, valid_rect
 from .storage import Store
 
+# Bump when the derivative encoding changes so stale caches are not served.
+DERIVED_CACHE_VERSION = 1
+# Bounded on-disk cache: every click in the local view creates one PNG.
+MAX_DERIVED_CACHE = 256
+
 
 def create_app(store: Store | None = None) -> Flask:
     app = Flask(__name__)
@@ -140,6 +145,7 @@ def create_app(store: Store | None = None) -> Flask:
             path = store.image_path(image_id)
             if path.exists():
                 path.unlink()
+            store.purge_derived(image_id)
             store.save_state(state)
         return _json_state("照片已删除")
 
@@ -274,6 +280,7 @@ def create_app(store: Store | None = None) -> Flask:
                 path = store.image_path(image["id"])
                 if path.exists():
                     path.unlink()
+                store.purge_derived(image["id"])
             store.save_state({"roster": [], "images": []})
         return _json_state("已清空全部素材")
 
@@ -297,6 +304,136 @@ def create_app(store: Store | None = None) -> Flask:
         if not path.exists():
             abort(404)
         return send_file(path, mimetype="image/png")
+
+    # ------------------------------------------------------------------ #
+    # derived images for annotation (never the original)
+    # ------------------------------------------------------------------ #
+    def _derived_spec(image: dict, kind: str, query) -> tuple[dict, tuple[int, int], str]:
+        """Resolve a derivative request to (region, output size, cache key).
+
+        ``thumb`` is the whole image scaled to fit 1024 px per axis.
+        ``local`` is a 1:1 original-pixel window centred on ``cx``/``cy``
+        (query params), clipped to the image and capped at 1024 px per axis.
+        Unknown views are rejected instead of cropping arbitrary regions.
+        """
+        width, height = int(image["width"]), int(image["height"])
+        if kind == "thumb":
+            region = {"x": 0, "y": 0, "w": width, "h": height}
+            out_size = imaging.fit_derived_size(width, height)
+            key = f"thumb_{out_size[0]}x{out_size[1]}"
+            return region, out_size, key
+        if kind == "local":
+            try:
+                cx = int(query.get("cx"))
+                cy = int(query.get("cy"))
+            except (TypeError, ValueError):
+                raise ApiError("局部视图需要整数 cx、cy（原图像素）")
+            size = query.get("size", imaging.LOCAL_VIEW_SIZE)
+            try:
+                size = int(size)
+            except (TypeError, ValueError):
+                raise ApiError("size 必须是整数")
+            region = imaging.local_region(width, height, cx, cy, size)
+            key = f"local_{region['x']}_{region['y']}_{region['w']}x{region['h']}"
+            return region, (region["w"], region["h"]), key
+        raise ApiError("未知的派生图类型", 404)
+
+    def _derived_payload(image: dict, region: dict, out_size: tuple[int, int],
+                         key: str) -> dict:
+        prefix = f"/api/derived/{image['id']}"
+        return {
+            "image_id": image["id"],
+            "source": {"w": int(image["width"]), "h": int(image["height"])},
+            "region": region,
+            "size": {"w": out_size[0], "h": out_size[1]},
+            "url": f"{prefix}/{key}.png",
+        }
+
+    def _trim_derived_cache() -> None:
+        """Drop the oldest derivative PNGs once the bounded cache overflows."""
+        paths = list(store.derived_dir.glob("*.png"))
+        if len(paths) <= MAX_DERIVED_CACHE:
+            return
+        paths.sort(key=lambda p: p.stat().st_mtime)
+        for path in paths[: len(paths) - MAX_DERIVED_CACHE]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    @app.get("/api/images/<image_id>/thumb.json")
+    def thumb_meta(image_id: str):
+        state = store.load_state()
+        image = store.find_image(state, image_id)
+        if image is None:
+            raise ApiError("图片不存在", 404)
+        region, out_size, key = _derived_spec(image, "thumb", request.args)
+        return jsonify(_derived_payload(image, region, out_size, key))
+
+    @app.get("/api/images/<image_id>/local.json")
+    def local_meta(image_id: str):
+        state = store.load_state()
+        image = store.find_image(state, image_id)
+        if image is None:
+            raise ApiError("图片不存在", 404)
+        region, out_size, key = _derived_spec(image, "local", request.args)
+        payload = _derived_payload(image, region, out_size, key)
+        payload["request"] = {"cx": request.args.get("cx"),
+                              "cy": request.args.get("cy")}
+        return jsonify(payload)
+
+    @app.get("/api/derived/<image_id>/<path:key>.png")
+    def derived_png(image_id: str, key: str):
+        with store.lock:
+            state = store.load_state()
+            image = store.find_image(state, image_id)
+            if image is None:
+                abort(404)
+            source = store.image_path(image_id)
+            if not source.exists():
+                abort(404)
+            # Recompute the geometry from the key so a crafted key can never
+            # ask for a region outside the image or a size above 1024.
+            fingerprint = store.source_fingerprint(image_id)
+            if key.startswith("thumb_"):
+                region, out_size, canonical = _derived_spec(image, "thumb", {})
+            elif key.startswith("local_"):
+                try:
+                    _, x, y, wh = key.split("_", 3)
+                    w, h = (int(v) for v in wh.split("x"))
+                except ValueError:
+                    abort(404)
+                region = {"x": int(x), "y": int(y), "w": w, "h": h}
+                # Only the canonical window for its own centre is served, so a
+                # crafted key cannot request an arbitrary sub-region.
+                if not valid_rect(region, image["width"], image["height"]) \
+                        or w > imaging.DERIVED_MAX_DIM \
+                        or h > imaging.DERIVED_MAX_DIM \
+                        or imaging.local_region(image["width"], image["height"],
+                                                int(x) + w // 2,
+                                                int(y) + h // 2) != region:
+                    abort(404)
+                out_size = (w, h)
+                canonical = key
+            else:
+                abort(404)
+            if key != canonical:
+                abort(404)
+            cache_key = f"{canonical}_{fingerprint}_v{DERIVED_CACHE_VERSION}"
+            cache_path = store.derived_path(image_id, cache_key)
+            if not cache_path.exists():
+                try:
+                    png = imaging.render_derived_png(source, region, out_size)
+                except ValueError:
+                    abort(400)
+                tmp = cache_path.with_suffix(".png.tmp")
+                tmp.write_bytes(png)
+                tmp.replace(cache_path)
+                _trim_derived_cache()
+            response = send_file(cache_path, mimetype="image/png")
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            response.headers["ETag"] = f'"{cache_key}"'
+            return response
 
     @app.get("/api/preview/<token>/<image_id>/<crop_id>")
     def preview_crop(token, image_id, crop_id):

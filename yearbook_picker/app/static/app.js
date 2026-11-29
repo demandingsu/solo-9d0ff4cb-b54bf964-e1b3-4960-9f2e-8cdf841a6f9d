@@ -3,7 +3,26 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const state = { payload: null, selectedImageId: null, imageEl: null, drawing: null };
+  const VIEW_THUMB = "thumb";
+  const VIEW_LOCAL = "local";
+  const LOCAL_SIZE = 1024;      // original-pixel window requested per click
+  const MIN_DRAG_SOURCE = 4;    // minimum box edge in original pixels
+  const state = {
+    payload: null,
+    selectedImageId: null,
+    viewKind: VIEW_THUMB,
+    localCenter: null,          // {cx, cy} in original pixels
+    view: {
+      key: null,                // identifies image + view + window
+      meta: null,
+      imageEl: null,
+      status: "idle",           // idle | loading | ready | error
+      error: "",
+      seq: 0,
+    },
+    seqCounter: 0,
+    drawing: null,
+  };
 
   const els = {
     rosterInput: $("#roster-input"),
@@ -16,6 +35,12 @@
     faceName: $("#face-name"),
     canvas: $("#canvas"),
     canvasEmpty: $("#canvas-empty"),
+    canvasStatus: $("#canvas-status"),
+    canvasStatusText: $("#canvas-status-text"),
+    btnRetryView: $("#btn-retry-view"),
+    btnViewThumb: $("#btn-view-thumb"),
+    btnViewLocal: $("#btn-view-local"),
+    viewLabel: $("#view-label"),
     faceTable: $("#face-table tbody"),
     cropTable: $("#crop-table tbody"),
     cropCounter: $("#crop-counter"),
@@ -26,6 +51,7 @@
     toast: $("#toast"),
   };
   const ctx = els.canvas.getContext("2d");
+  const BG = "#1e293b";
 
   // ------------------------------------------------------------------ //
   // API helpers
@@ -69,13 +95,175 @@
   }
 
   // ------------------------------------------------------------------ //
-  // rendering
+  // view lifecycle: only derived images (<= 1024 px per axis)
   // ------------------------------------------------------------------ //
   function currentImage() {
     const images = state.payload.state.images;
     return images.find((im) => im.id === state.selectedImageId) || images[0] || null;
   }
 
+  function localCenterFor(image) {
+    if (!state.localCenter) {
+      return { cx: Math.round(image.width / 2), cy: Math.round(image.height / 2) };
+    }
+    return {
+      cx: Math.max(0, Math.min(image.width, Math.round(state.localCenter.cx))),
+      cy: Math.max(0, Math.min(image.height, Math.round(state.localCenter.cy))),
+    };
+  }
+
+  function viewKey(image) {
+    if (!image) return null;
+    if (state.viewKind === VIEW_LOCAL) {
+      const c = localCenterFor(image);
+      return `${image.id}|${VIEW_LOCAL}|${c.cx},${c.cy}`;
+    }
+    return `${image.id}|${VIEW_THUMB}`;
+  }
+
+  function ensureView(image) {
+    if (!image) {
+      state.drawing = null;
+      state.view = {
+        key: null, meta: null, imageEl: null,
+        status: "idle", error: "", seq: ++state.seqCounter,
+      };
+      els.canvas.style.display = "none";
+      els.canvasEmpty.style.display = "flex";
+      els.viewLabel.textContent = "";
+      updateViewChrome();
+      return;
+    }
+    els.canvas.style.display = "block";
+    els.canvasEmpty.style.display = "none";
+    const key = viewKey(image);
+    if (state.view.key !== key) {
+      startLoad(image, key);
+    } else {
+      drawCanvas();
+      updateViewChrome();
+    }
+  }
+
+  function startLoad(image, key) {
+    const seq = ++state.seqCounter;
+    state.drawing = null;   // an unfinished drag never survives a view change
+    state.view = {
+      key, meta: null, imageEl: null,
+      status: "loading", error: "", seq,
+    };
+    drawCanvas();           // clears the canvas: no stale image is painted
+    updateViewChrome();
+
+    const isLocal = state.viewKind === VIEW_LOCAL;
+    const center = localCenterFor(image);
+    const base = `/api/images/${encodeURIComponent(image.id)}`;
+    const metaUrl = isLocal
+      ? `${base}/local.json?cx=${center.cx}&cy=${center.cy}&size=${LOCAL_SIZE}`
+      : `${base}/thumb.json`;
+    const label = isLocal ? "局部 1:1" : "整图缩略图";
+
+    fetch(metaUrl)
+      .then((res) => {
+        if (!res.ok) throw new Error(`${label}加载失败 (${res.status})`);
+        return res.json();
+      })
+      .then((meta) => {
+        if (!isCurrent(seq, key)) return;
+        state.view.meta = meta;
+        updateViewChrome();
+        const img = new Image();
+        img.onload = () => {
+          if (!isCurrent(seq, key)) return;   // a newer view won the race
+          state.view.imageEl = img;
+          state.view.status = "ready";
+          drawCanvas();
+          updateViewChrome();
+        };
+        img.onerror = () => {
+          if (!isCurrent(seq, key)) return;
+          failView(seq, key, `${label}图片加载失败`);
+        };
+        img.src = meta.url;   // derived PNG only, never /api/raw
+      })
+      .catch((err) => {
+        if (!isCurrent(seq, key)) return;
+        failView(seq, key, err.message);
+      });
+  }
+
+  function isCurrent(seq, key) {
+    return state.view.seq === seq && state.view.key === key;
+  }
+
+  function failView(seq, key, message) {
+    if (!isCurrent(seq, key)) return;
+    state.view.imageEl = null;
+    state.view.status = "error";
+    state.view.error = message;
+    drawCanvas();            // clears: keeps saved annotations, shows no image
+    updateViewChrome();
+  }
+
+  function retryCurrentView() {
+    const image = currentImage();
+    if (!image) return;
+    startLoad(image, viewKey(image));
+  }
+
+  function openLocalView(cx, cy) {
+    state.localCenter = { cx, cy };
+    state.viewKind = VIEW_LOCAL;
+    render();
+  }
+
+  function updateViewChrome() {
+    const image = currentImage();
+    const kindLabel = state.viewKind === VIEW_LOCAL ? "局部 1:1" : "整图缩略图";
+    els.btnViewThumb.classList.toggle("active", state.viewKind === VIEW_THUMB);
+    els.btnViewLocal.classList.toggle("active", state.viewKind === VIEW_LOCAL);
+
+    if (!image) {
+      els.viewLabel.textContent = "";
+      els.canvasStatus.classList.add("hidden");
+      return;
+    }
+    const meta = state.view.meta;
+    if (state.view.status === "ready" && meta) {
+      if (state.viewKind === VIEW_LOCAL) {
+        els.viewLabel.textContent =
+          `局部 1:1 · 原图区域 (${meta.region.x}, ${meta.region.y}) ` +
+          `${meta.region.w}×${meta.region.h} · 原图 ${image.width}×${image.height}`;
+      } else {
+        els.viewLabel.textContent =
+          `整图 · 原图 ${image.width}×${image.height} → 派生 ${meta.size.w}×${meta.size.h}`;
+      }
+    } else if (state.view.status === "loading") {
+      els.viewLabel.textContent = `${kindLabel} · 正在加载…`;
+    } else if (state.view.status === "error") {
+      els.viewLabel.textContent = `${kindLabel} · 加载失败`;
+    } else {
+      els.viewLabel.textContent = kindLabel;
+    }
+
+    const showStatus = state.view.status === "loading" || state.view.status === "error";
+    els.canvasStatus.classList.toggle("hidden", !showStatus);
+    if (state.view.status === "loading") {
+      els.canvasStatusText.textContent = `正在加载${kindLabel}…`;
+      els.btnRetryView.classList.add("hidden");
+    } else if (state.view.status === "error") {
+      els.canvasStatusText.textContent =
+        `${kindLabel}加载失败：${state.view.error}（已保存的标注不受影响）`;
+      els.btnRetryView.classList.remove("hidden");
+    } else {
+      els.canvasStatusText.textContent = "";
+      els.btnRetryView.classList.add("hidden");
+    }
+  }
+
+  // ------------------------------------------------------------------ //
+  // rendering
+  // ------------------------------------------------------------------ //
   function render() {
     const { state: s, solver } = state.payload;
     // roster textarea: only overwrite when not focused to avoid caret jumps
@@ -85,10 +273,12 @@
     els.rosterOptions.innerHTML = s.roster
       .map((n) => `<option value="${escapeHtml(n)}"></option>`).join("");
 
-    renderTabs(s.images);
+    // Resolve the selected image first so the tab strip paints the active
+    // state on the very first render (when nothing was selected yet).
     const image = currentImage();
     state.selectedImageId = image ? image.id : null;
-    renderCanvas(image);
+    renderTabs(s.images);
+    ensureView(image);
     renderTables(image);
     renderSolver(s, solver);
   }
@@ -106,75 +296,85 @@
       .join("");
   }
 
-  function renderCanvas(image) {
+  function drawCanvas() {
+    const canvas = els.canvas;
+    const view = state.view;
+    const image = currentImage();
+
     if (!image) {
-      els.canvas.style.display = "none";
-      els.canvasEmpty.style.display = "flex";
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      updateViewChrome();
       return;
     }
-    els.canvas.style.display = "block";
-    els.canvasEmpty.style.display = "none";
 
-    if (!state.imageEl || state.imageEl.dataset.id !== image.id) {
-      const img = new Image();
-      img.dataset.id = image.id;
-      img.onload = drawCanvas;
-      img.src = `/api/raw/${image.id}`;
-      state.imageEl = img;
-    } else {
-      drawCanvas();
+    // Until the current view's derivative has loaded, paint nothing but the
+    // backdrop: a previous photo/window is never left on the canvas.
+    if (view.status !== "ready" || !view.meta || !view.imageEl) {
+      if (canvas.width > 0 && canvas.height > 0) {
+        ctx.fillStyle = BG;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      return;
     }
-  }
 
-  function canvasScale(image) {
-    // fit the canvas width to the container; keep original-pixel coordinates
-    const maxW = els.canvas.parentElement.clientWidth || 800;
-    const scale = Math.min(1, maxW / image.width);
-    return scale;
-  }
+    const meta = view.meta;
+    const sx = meta.size.w / meta.region.w;
+    const sy = meta.size.h / meta.region.h;
+    // Canvas backing store is the derived size, capped at 1024 per axis.
+    canvas.width = meta.size.w;
+    canvas.height = meta.size.h;
+    ctx.drawImage(view.imageEl, 0, 0, canvas.width, canvas.height);
 
-  function drawCanvas() {
-    const image = currentImage();
-    if (!image || !state.imageEl || state.imageEl.dataset.id !== image.id) return;
-    const scale = canvasScale(image);
-    els.canvas.width = Math.round(image.width * scale);
-    els.canvas.height = Math.round(image.height * scale);
-    ctx.drawImage(state.imageEl, 0, 0, els.canvas.width, els.canvas.height);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, canvas.width, canvas.height);
+    ctx.clip();
 
     for (const face of image.faces) {
-      drawRect(face, scale, "rgba(37,99,235,0.9)", "rgba(37,99,235,0.18)", face.name);
+      drawRect(toCanvas(face, meta, sx, sy), "rgba(37,99,235,0.9)",
+               "rgba(37,99,235,0.18)", face.name);
     }
     for (const crop of image.crops) {
       const bad = crop.status === "invalid";
-      drawRect(crop, scale,
+      drawRect(toCanvas(crop, meta, sx, sy),
         bad ? "rgba(185,28,28,0.95)" : "rgba(21,128,61,0.95)",
         bad ? "rgba(185,28,28,0.15)" : "rgba(21,128,61,0.15)",
         bad ? `✗ ${crop.reason}` : `✓ ${crop.names.join(", ")}`);
     }
     if (state.drawing) {
       const d = state.drawing;
+      const r = toCanvas(d, meta, sx, sy);
       ctx.strokeStyle = d.mode === "face" ? "#f59e0b" : "#10b981";
       ctx.setLineDash([6, 4]);
       ctx.lineWidth = 2;
-      ctx.strokeRect(d.x * scale, d.y * scale, d.w * scale, d.h * scale);
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
       ctx.setLineDash([]);
     }
+    ctx.restore();
   }
 
-  function drawRect(rect, scale, stroke, fill, label) {
-    const x = rect.x * scale, y = rect.y * scale;
-    const w = rect.w * scale, h = rect.h * scale;
+  // Original-pixel rect -> canvas rect for the current view window.
+  function toCanvas(rect, meta, sx, sy) {
+    return {
+      x: (rect.x - meta.region.x) * sx,
+      y: (rect.y - meta.region.y) * sy,
+      w: rect.w * sx,
+      h: rect.h * sy,
+    };
+  }
+
+  function drawRect(r, stroke, fill, label) {
     ctx.fillStyle = fill;
-    ctx.fillRect(x, y, w, h);
+    ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 2;
-    ctx.strokeRect(x, y, w, h);
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
     ctx.font = "12px sans-serif";
     const tw = ctx.measureText(label).width + 10;
     ctx.fillStyle = stroke;
-    ctx.fillRect(x, Math.max(0, y - 17), tw, 17);
+    ctx.fillRect(r.x, Math.max(0, r.y - 17), tw, 17);
     ctx.fillStyle = "#fff";
-    ctx.fillText(label, x + 5, Math.max(12, y - 5));
+    ctx.fillText(label, r.x + 5, Math.max(12, r.y - 5));
   }
 
   function renderTables(image) {
@@ -259,48 +459,73 @@
   }
 
   // ------------------------------------------------------------------ //
-  // canvas drawing (original-pixel coordinates)
+  // pointer -> original-pixel coordinates (works for both views)
   // ------------------------------------------------------------------ //
-  function pointerToImage(event) {
+  function eventToSource(event) {
+    const meta = state.view.meta;
     const image = currentImage();
+    if (!meta || !image || state.view.status !== "ready") return null;
     const rect = els.canvas.getBoundingClientRect();
-    const scale = canvasScale(image);
-    return {
-      x: Math.round((event.clientX - rect.left) / scale),
-      y: Math.round((event.clientY - rect.top) / scale),
-    };
+    if (!rect.width || !rect.height) return null;
+    const canvasX = (event.clientX - rect.left) * (els.canvas.width / rect.width);
+    const canvasY = (event.clientY - rect.top) * (els.canvas.height / rect.height);
+    const sx = meta.size.w / meta.region.w;
+    const sy = meta.size.h / meta.region.h;
+    const x = Math.max(0, Math.min(image.width,
+      Math.round(meta.region.x + canvasX / sx)));
+    const y = Math.max(0, Math.min(image.height,
+      Math.round(meta.region.y + canvasY / sy)));
+    return { x, y, canvasX, canvasY };
   }
 
   els.canvas.addEventListener("pointerdown", (event) => {
-    const image = currentImage();
-    if (!image) return;
-    if (els.mode.value === "crop" && image.crops.length >= 3) {
-      toast("每张原图最多 3 个候选裁切框", true);
-      return;
-    }
-    const p = pointerToImage(event);
-    state.drawing = { mode: els.mode.value, x: p.x, y: p.y, w: 0, h: 0 };
+    if (!currentImage() || state.view.status !== "ready") return;
+    const p = eventToSource(event);
+    if (!p) return;
+    state.drawing = {
+      mode: els.mode.value,
+      startX: p.x, startY: p.y,
+      x: p.x, y: p.y, w: 0, h: 0,
+      startCanvasX: p.canvasX, startCanvasY: p.canvasY,
+      moved: false,
+      pointerId: event.pointerId,
+    };
     els.canvas.setPointerCapture(event.pointerId);
   });
 
   els.canvas.addEventListener("pointermove", (event) => {
-    if (!state.drawing) return;
+    const d = state.drawing;
+    if (!d || event.pointerId !== d.pointerId) return;
+    const p = eventToSource(event);
+    if (!p) return;
+    if (Math.hypot(p.canvasX - d.startCanvasX, p.canvasY - d.startCanvasY) > 3) {
+      d.moved = true;
+    }
+    if (!d.moved) return;   // a click stays a click, even if the pointer jitters
     const image = currentImage();
-    const p = pointerToImage(event);
-    const x = Math.max(0, Math.min(state.drawing.x, p.x));
-    const y = Math.max(0, Math.min(state.drawing.y, p.y));
-    state.drawing.w = Math.min(Math.abs(p.x - state.drawing.x), image.width - x);
-    state.drawing.h = Math.min(Math.abs(p.y - state.drawing.y), image.height - y);
-    state.drawing.x = x;
-    state.drawing.y = y;
+    const x = Math.max(0, Math.min(d.startX, p.x));
+    const y = Math.max(0, Math.min(d.startY, p.y));
+    d.x = x;
+    d.y = y;
+    d.w = Math.min(Math.abs(p.x - d.startX), image.width - x);
+    d.h = Math.min(Math.abs(p.y - d.startY), image.height - y);
     drawCanvas();
   });
 
-  els.canvas.addEventListener("pointerup", async () => {
+  els.canvas.addEventListener("pointerup", async (event) => {
     const d = state.drawing;
+    if (!d || event.pointerId !== d.pointerId) return;
     state.drawing = null;
-    if (!d || d.w < 4 || d.h < 4) { drawCanvas(); return; }
     const image = currentImage();
+    if (!image) return;
+    if (!d.moved) {
+      handleViewClick(d, image);
+      return;
+    }
+    if (d.w < MIN_DRAG_SOURCE || d.h < MIN_DRAG_SOURCE) {
+      drawCanvas();
+      return;
+    }
     try {
       if (d.mode === "face") {
         const name = els.faceName.value.trim();
@@ -310,6 +535,11 @@
           body: JSON.stringify({ name, x: d.x, y: d.y, w: d.w, h: d.h }),
         });
       } else {
+        if (image.crops.length >= 3) {
+          toast("每张原图最多 3 个候选裁切框", true);
+          drawCanvas();
+          return;
+        }
         await api(`/api/images/${image.id}/crops`, {
           method: "POST", json: true,
           body: JSON.stringify({ x: d.x, y: d.y, w: d.w, h: d.h }),
@@ -321,9 +551,41 @@
     }
   });
 
+  els.canvas.addEventListener("pointercancel", () => {
+    state.drawing = null;
+    drawCanvas();
+  });
+
+  // Click (no drag): thumbnail -> 1:1 window at that point; local -> recentre.
+  function handleViewClick(point, image) {
+    if (state.viewKind === VIEW_THUMB) {
+      openLocalView(point.x, point.y);
+      return;
+    }
+    const center = localCenterFor(image);
+    if (center.cx === point.x && center.cy === point.y) return;
+    openLocalView(point.x, point.y);
+  }
+
   // ------------------------------------------------------------------ //
   // events
   // ------------------------------------------------------------------ //
+  els.btnViewThumb.addEventListener("click", () => {
+    state.viewKind = VIEW_THUMB;
+    render();
+  });
+
+  els.btnViewLocal.addEventListener("click", () => {
+    const image = currentImage();
+    if (!image) return;
+    const center = localCenterFor(image);
+    state.viewKind = VIEW_LOCAL;
+    state.localCenter = center;
+    render();
+  });
+
+  els.btnRetryView.addEventListener("click", retryCurrentView);
+
   $("#btn-roster-save").addEventListener("click", async () => {
     const roster = els.rosterInput.value.split("\n").map((s) => s.trim());
     try {
@@ -356,13 +618,19 @@
       try {
         await api(`/api/images/${delId}`, { method: "DELETE" });
         if (state.selectedImageId === delId) state.selectedImageId = null;
+        state.viewKind = VIEW_THUMB;
+        state.localCenter = null;
+        render();
       } catch (err) { toast(err.message, true); }
       return;
     }
     const li = event.target.closest("li[data-id]");
     if (li) {
+      if (li.dataset.id === state.selectedImageId) return;
       state.selectedImageId = li.dataset.id;
-      state.imageEl = null;
+      state.viewKind = VIEW_THUMB;   // photo switch starts from the whole image
+      state.localCenter = null;
+      state.drawing = null;
       render();
     }
   });
@@ -405,7 +673,8 @@
     try {
       const data = await api("/api/sample", { method: "POST" });
       state.selectedImageId = data.state.images[0]?.id;
-      state.imageEl = null;
+      state.viewKind = VIEW_THUMB;
+      state.localCenter = null;
       render();
     } catch (err) { toast(err.message, true); }
   });
@@ -415,7 +684,9 @@
     try {
       await api("/api/reset", { method: "POST" });
       state.selectedImageId = null;
-      state.imageEl = null;
+      state.localCenter = null;
+      state.viewKind = VIEW_THUMB;
+      render();
     } catch (err) { toast(err.message, true); }
   });
 

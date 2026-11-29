@@ -47,12 +47,24 @@
         <input id="face-name" list="roster-options" placeholder="输入或选择姓名">
         <datalist id="roster-options"></datalist>
       </label>
-      <span class="hint">在图上拖拽即可画框；也可在右侧表格直接改坐标。</span>
+      <span class="hint">拖拽画框；整图视图下单击图上任意处可查看原像素局部，局部视图下单击可平移取景。</span>
     </div>
     <div class="editor-body">
       <div class="canvas-wrap">
-        <canvas id="canvas" width="800" height="400"></canvas>
-        <p id="canvas-empty" class="hint">请先上传或载入照片。</p>
+        <div id="view-bar">
+          <button id="btn-view-thumb" type="button" class="ghost">整图缩略图</button>
+          <button id="btn-view-local" type="button" class="ghost">局部 1:1</button>
+          <span id="view-label" class="hint"></span>
+        </div>
+        <div class="canvas-stage">
+          <canvas id="canvas" width="800" height="400"></canvas>
+          <p id="canvas-empty" class="hint">请先上传或载入照片。</p>
+          <div id="canvas-status" class="canvas-status hidden">
+            <span id="canvas-status-text"></span>
+            <button id="btn-retry-view" type="button">重试当前视图</button>
+          </div>
+        </div>
+        <p class="hint canvas-note">标注画布只加载派生图（长宽各 ≤ 1024 像素）；裁图预览与 ZIP 仍从原图生成。</p>
       </div>
       <div class="side-tables">
         <h3>人脸框</h3>
