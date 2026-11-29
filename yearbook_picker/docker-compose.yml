@@ -1,0 +1,22 @@
+services:
+  yearbook-picker:
+    build: .
+    image: yearbook-picker:latest
+    container_name: yearbook-picker
+    ports:
+      - "8000:8000"
+    volumes:
+      - yearbook-data:/data
+    environment:
+      # single-worker gunicorn keeps state consistent; data persists in the
+      # named volume so restarts keep roster, photos and boxes.
+      YEARBOOK_DATA_DIR: /data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  yearbook-data:

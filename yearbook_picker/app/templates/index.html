@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>社团年册选片 · 人脸精确覆盖</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>社团年册选片</h1>
+  <p class="sub">名单上每个人恰好露面一次 · 每图至多选用一个裁切框 · 截断人脸的框自动淘汰</p>
+  <div class="header-actions">
+    <button id="btn-sample" type="button">载入合成样例</button>
+    <button id="btn-reset" type="button" class="danger">清空全部素材</button>
+  </div>
+</header>
+
+<main>
+  <section class="card" id="roster-card">
+    <h2>1 · 名单</h2>
+    <p class="hint">每行一个姓名（自动去重、去空行）。</p>
+    <textarea id="roster-input" rows="6" placeholder="Alice&#10;Bob&#10;Carol"></textarea>
+    <div class="row">
+      <button id="btn-roster-save" type="button">保存名单</button>
+      <span id="roster-status" class="status"></span>
+    </div>
+  </section>
+
+  <section class="card" id="upload-card">
+    <h2>2 · 合照（最多 12 张 PNG）</h2>
+    <input type="file" id="file-input" accept="image/png" multiple>
+    <div id="upload-status" class="status"></div>
+    <ul id="image-tabs"></ul>
+  </section>
+
+  <section class="card" id="editor-card">
+    <h2>3 · 标注人脸框与候选裁切框（原图像素坐标）</h2>
+    <div class="toolbar">
+      <label>模式：
+        <select id="mode-select">
+          <option value="face">画人脸框（需填姓名）</option>
+          <option value="crop">画候选裁切框（每图至多 3 个）</option>
+        </select>
+      </label>
+      <label class="roster-pick">姓名：
+        <input id="face-name" list="roster-options" placeholder="输入或选择姓名">
+        <datalist id="roster-options"></datalist>
+      </label>
+      <span class="hint">在图上拖拽即可画框；也可在右侧表格直接改坐标。</span>
+    </div>
+    <div class="editor-body">
+      <div class="canvas-wrap">
+        <canvas id="canvas" width="800" height="400"></canvas>
+        <p id="canvas-empty" class="hint">请先上传或载入照片。</p>
+      </div>
+      <div class="side-tables">
+        <h3>人脸框</h3>
+        <table id="face-table">
+          <thead><tr><th>姓名</th><th>x</th><th>y</th><th>w</th><th>h</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>候选裁切框 <small id="crop-counter"></small></h3>
+        <table id="crop-table">
+          <thead><tr><th>x</th><th>y</th><th>w</th><th>h</th><th>状态</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="solver-card">
+    <h2>4 · 组合结果与下载</h2>
+    <div id="solver-summary"></div>
+    <div id="solution-panel"></div>
+    <div class="row">
+      <button id="btn-download" type="button" disabled>打包下载当前组合（ZIP）</button>
+      <span id="download-status" class="status"></span>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

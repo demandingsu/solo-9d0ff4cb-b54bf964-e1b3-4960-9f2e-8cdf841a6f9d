@@ -1,0 +1,1 @@
+"""Yearbook picker application package."""
